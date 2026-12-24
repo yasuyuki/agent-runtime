@@ -70,6 +70,30 @@ class VerificationSkillTests(unittest.TestCase):
         self.assertEqual((code, result["status"], result["feature_status"]), (3, "not-run", "not-run"))
         self.assertIsNone(result["cleanup"]["scratch"])
 
+    def test_revision_is_only_that_of_the_sources_own_repository(self):
+        def git(where, *args):
+            return subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                                   "-C", str(where), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        def target():
+            _, result, _ = self.verify(copy, "--doctor-only")
+            self.assertIn("pyproject.toml", result["target"]["inputs_sha256"])
+            return result["target"]["revision"], result["target"]["dirty"]
+
+        copy = self.base / "outer" / "copy"
+        shutil.copytree(ROOT / "src", copy / "src", ignore=shutil.ignore_patterns("*.egg-info", "__pycache__"))
+        shutil.copy2(ROOT / "pyproject.toml", copy)
+        self.assertEqual(target(), ("unknown", "unknown"))
+        git(copy.parent, "init", "-q")
+        git(copy.parent, "commit", "-q", "--allow-empty", "-m", "unrelated")
+        self.assertEqual(target(), ("unknown", "unknown"))
+        git(copy, "init", "-q")
+        git(copy, "add", ".")
+        git(copy, "commit", "-q", "-m", "own")
+        self.assertEqual(target(), (git(copy, "rev-parse", "HEAD"), False))
+        (copy / "new.txt").write_text("new")
+        self.assertEqual(target(), (git(copy, "rev-parse", "HEAD"), True))
+
 
 if __name__ == "__main__":
     unittest.main()

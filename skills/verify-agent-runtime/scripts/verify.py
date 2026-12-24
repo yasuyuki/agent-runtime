@@ -62,9 +62,11 @@ def doctor(repo, lifecycle):
     version = command([str(lifecycle), "--version"], repo)
     if version.returncode:
         raise ValueError("workspace-lifecycle --version failed: " + version.stderr.strip())
+    # Git also answers from a repository that merely contains this copy; only its own root has no prefix.
+    prefix = command(["git", "rev-parse", "--show-prefix"], repo)
     revision = command(["git", "rev-parse", "HEAD"], repo)
     status = command(["git", "status", "--porcelain", "--untracked-files=normal"], repo)
-    readable = not (revision.returncode or status.returncode)
+    readable = not (prefix.returncode or prefix.stdout.strip() or revision.returncode or status.returncode)
     inputs = [pyproject, *sorted((repo / "src").rglob("*.py"))]
     return {
         "revision": revision.stdout.strip() if readable else "unknown",
