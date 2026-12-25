@@ -41,6 +41,11 @@ runtime launches the physical target and reports the original argv as
 `configured_vendor` in `--explain`. Other resolution errors still refuse the
 launch.
 
+On Windows, the launched process does not inherit the module directories that
+PowerShell 7 adds to `PSModulePath`, so Windows PowerShell 5.1 below it loads
+its own modules. Other entries stay in order. A PowerShell 7 process started
+later adds its directories again for its own children.
+
 The small schema keeps host-specific values in the configuration owner. This
 illustrates its shape; every shown path is a placeholder and every pin is the
 SHA-256 of the invoked source file.

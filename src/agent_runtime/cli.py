@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import signal
 import stat
@@ -310,6 +311,38 @@ def _receive(command, root):
                             + ' reason ' + str(reason) + ' stage ' + str(stage), _INDEPENDENT)
 
 
+# The module directories PowerShell 7 adds to PSModulePath: its own install (MSI/ZIP
+# or MSIX) and the machine and user directories only it uses. "PowerShell" must be
+# a whole path component, so WindowsPowerShell never matches.
+_POWERSHELL_7_MODULES = re.compile(
+    r'(?:^|\\)(?:PowerShell\\\d+(?:-preview)?'
+    r'|WindowsApps\\Microsoft\.PowerShell(?:Preview)?_[^\\]+'
+    r'|(?:Program Files|Documents)\\PowerShell)\\Modules$', re.IGNORECASE)
+
+
+def _child_environment(env):
+    """Drop PowerShell 7 module directories a Windows child would inherit.
+
+    PowerShell 7 drops them only when it starts powershell.exe itself. Through
+    any other process Windows PowerShell 5.1 inherits them and loads Core-only
+    modules. PowerShell 7 adds its own directories again when it starts.
+    """
+    if os.name != 'nt':
+        return env
+    for key in [name for name in env if name.upper() == 'PSMODULEPATH']:
+        entries = env[key].split(';')
+        kept = [entry for entry in entries if not _POWERSHELL_7_MODULES.search(
+            re.sub(r'[\\/]+', r'\\', entry.strip()).rstrip('\\'))]
+        if len(kept) == len(entries):
+            continue
+        if any(entry.strip() for entry in kept):
+            env[key] = ';'.join(kept)
+        else:
+            # Unset, each PowerShell builds its own default.
+            del env[key]
+    return env
+
+
 def _launch(command, env):
     if os.name == 'posix':
         os.execvpe(command[0], command, env)
@@ -393,7 +426,7 @@ def _run(tool, argv, config_path, independent=False):
         print(json.dumps({'notice': notice}, ensure_ascii=False), file=sys.stderr)
     # A real vendor may legitimately launch another managed CLI. Recursion
     # guards for receiver callbacks must not prohibit those descendants.
-    return _launch(plan['command'], os.environ.copy())
+    return _launch(plan['command'], _child_environment(os.environ.copy()))
 
 
 def _explain(tool, argv, config_path, independent):
