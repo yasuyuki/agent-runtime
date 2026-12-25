@@ -1,7 +1,11 @@
 """Native CLI adapter; configuration is explicit and other owners stay external."""
 from __future__ import annotations
 
+import base64
+import configparser
+import csv
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -241,6 +245,132 @@ def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+_REINSTALL = ('the configuration owner reviews and reinstalls the package; '
+              'the runtime never runs an unverified package')
+
+
+def _is_link(path):
+    metadata = os.lstat(path)
+    return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, 'st_reparse_tag', 0))
+
+
+def _python_files(package_dir):
+    """Relative POSIX path to file for every *.py; a link anywhere is refused."""
+    found = {}
+    pending = [Path(package_dir)]
+    while pending:
+        for entry in pending.pop().iterdir():
+            if _is_link(entry):
+                raise RuntimeError_('package contains a link or reparse point: ' + str(entry), _REINSTALL)
+            if entry.is_dir():
+                pending.append(entry)
+            elif entry.name.endswith('.py'):
+                found[entry.relative_to(package_dir).as_posix()] = entry
+    return found
+
+
+def package_tree_sha256(package_dir: Path, entry_points: Path) -> str:
+    """Digest an installed package without anything the installer regenerates.
+
+    Hash the byte-sorted UTF-8 lines "{sha256_hex}  {path}\n", one for each *.py
+    file, with its POSIX path relative to package_dir, and one for entry_points,
+    whose path is always "entry_points.txt". The versioned dist-info directory
+    name, the console launcher and bytecode are not part of the digest.
+    """
+    files = {**_python_files(package_dir), 'entry_points.txt': entry_points}
+    lines = sorted(f'{_sha256(path)}  {name}\n'.encode('utf-8') for name, path in files.items())
+    return hashlib.sha256(b''.join(lines)).hexdigest()
+
+
+def _distribution_name(value):
+    return re.sub(r'[-_.]+', '-', value).lower()
+
+
+def _record_rows(path):
+    """RECORD path to hash field, keyed the way this platform compares paths."""
+    rows = {}
+    try:
+        for row in csv.reader(io.StringIO(path.read_bytes().decode('utf-8'), newline=''), strict=True):
+            name, digest, _ = row
+            key = os.path.normcase(name)
+            if not name or key in rows:
+                raise ValueError('empty or repeated path')
+            rows[key] = digest
+    except (csv.Error, ValueError) as exc:
+        raise RuntimeError_('package RECORD is invalid: ' + str(path), _REINSTALL) from exc
+    return rows
+
+
+def _verify_package_pin(spec: dict, source: Path, label: str) -> None:
+    """Check the installed package behind the console script source.
+
+    spec is the package_pin object. Its sha256 pins the code and the entry
+    point. pip regenerates the launcher on every install, so the launcher is
+    checked against the RECORD of that same installation instead.
+    """
+    if (not isinstance(spec, dict) or set(spec) != {'distribution', 'package', 'sha256'}
+            or any(not isinstance(value, str) for value in spec.values())
+            or not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?', spec['distribution'])
+            or not re.fullmatch(r'[0-9A-Fa-f]{64}', spec['sha256'])):
+        raise RuntimeError_('invalid ' + label + ' package_pin', _FIX_CONFIG)
+
+    def plain(path, is_kind):
+        try:
+            linked = _is_link(path)
+        except OSError as exc:
+            raise RuntimeError_(label + ' package path is unavailable: ' + str(path), _REINSTALL) from exc
+        if linked or not is_kind(path):
+            raise RuntimeError_(label + ' package path is a link or has the wrong type: ' + str(path), _REINSTALL)
+
+    package = Path(spec['package'])
+    if not package.is_absolute() or '..' in package.parts:
+        raise RuntimeError_(label + ' package must be an absolute path without ..', _FIX_CONFIG)
+    for path in (*reversed(package.parents), package):
+        plain(path, Path.is_dir)
+    package = package.resolve()
+    site = package.parent
+    prefix = source.parent.parent
+    if prefix not in site.parents:
+        raise RuntimeError_(label + ' package is outside the environment of its source: ' + str(package), _FIX_CONFIG)
+
+    wanted = _distribution_name(spec['distribution'])
+    infos = [path for path in site.iterdir() if path.name.lower().endswith('.dist-info')
+             and _distribution_name(path.name[:-len('.dist-info')].rpartition('-')[0]) == wanted]
+    if len(infos) != 1:
+        raise RuntimeError_(label + ' package requires one ' + wanted + ' dist-info directory, found '
+                            + str(len(infos)) + ': ' + str(site), _REINSTALL)
+    plain(infos[0], Path.is_dir)
+    entry_points, record = infos[0] / 'entry_points.txt', infos[0] / 'RECORD'
+    plain(entry_points, Path.is_file)
+    plain(record, Path.is_file)
+
+    script = source.stem if source.suffix.lower() == '.exe' else source.name
+    parser = configparser.ConfigParser(delimiters=('=',), interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(entry_points.read_bytes().decode('utf-8'))
+    except (configparser.Error, ValueError) as exc:
+        raise RuntimeError_(label + ' entry_points.txt is invalid: ' + str(entry_points), _REINSTALL) from exc
+    module, _, function = parser.get('console_scripts', script, fallback='').partition(':')
+    if module.split('.')[0] != package.name or function != 'main':
+        raise RuntimeError_(label + ' console script ' + script + ' does not enter package ' + package.name, _REINSTALL)
+
+    if package_tree_sha256(package, entry_points) != spec['sha256'].lower():
+        raise RuntimeError_(label + ' package pin does not match: ' + str(package),
+                            'the configuration owner reviews the changed package and updates its package_pin; '
+                            'the runtime never runs an unpinned ' + label)
+
+    rows = _record_rows(record)
+    launcher = os.path.normcase(os.path.relpath(source, site))
+    digest = base64.urlsafe_b64encode(hashlib.sha256(source.read_bytes()).digest()).rstrip(b'=').decode()
+    if rows.get(launcher) != 'sha256=' + digest:
+        raise RuntimeError_(label + ' source does not match its package RECORD: ' + str(source), _REINSTALL)
+    recorded = {name for name in rows
+                if name.startswith(os.path.normcase(package.name + '/')) and name.endswith('.py')}
+    if recorded != {os.path.normcase(package.name + '/' + name) for name in _python_files(package)}:
+        raise RuntimeError_(label + ' package files differ from its RECORD: ' + str(package), _REINSTALL)
+
+
 def _dependency(spec, label):
     if not isinstance(spec, dict):
         raise RuntimeError_(label + ' interface is required')
@@ -248,6 +378,11 @@ def _dependency(spec, label):
     source = _absolute(spec.get('source'), label + ' source')
     if not any(Path(arg).is_absolute() and Path(arg).resolve() == source for arg in command):
         raise RuntimeError_(label + ' source must be an invoked absolute argv element')
+    if 'package_pin' in spec:
+        if label != 'lifecycle' or 'pins' in spec:
+            raise RuntimeError_(label + ' accepts package_pin only for a lifecycle and without pins', _FIX_CONFIG)
+        _verify_package_pin(spec['package_pin'], source, label)
+        return command
     pins = spec.get('pins')
     if label == 'handoff':
         pins = [{'path': str(source), 'sha256': spec.get('source_sha256')}]

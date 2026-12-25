@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -287,6 +288,188 @@ class RuntimeTests(unittest.TestCase):
             result = self.invoke(tool, *args)
             self.assertEqual(result.returncode, 2)
             self.assertIn('workspaces must be a list', result.stderr)
+
+    def install_package(self, launcher, name="venv"):
+        """Lay out what pip installs: launcher, package, dist-info and RECORD."""
+        source = self.root / name / launcher
+        windows = source.suffix == ".exe"
+        site = self.root / name / ("Lib/site-packages" if windows else "lib/python3.14/site-packages")
+        package = site / "workspace_lifecycle"
+        info = site / "workspace_lifecycle-1.0.dist-info"
+        for directory in (source.parent, package / "sub", info):
+            directory.mkdir(parents=True)
+        source.write_bytes(self.life.read_bytes())
+        (package / "__init__.py").write_bytes(b"")
+        (package / "cli.py").write_bytes(b"def main(): pass\n")
+        (package / "sub" / "mod.py").write_bytes(b"x = 1\n")
+        (package / "data.txt").write_bytes(b"not code\n")
+        (info / "entry_points.txt").write_bytes(b"[console_scripts]\nworkspace-lifecycle = workspace_lifecycle.cli:main\n")
+        self.write_record(source, package, info)
+        self.write_package_config(source, package, info)
+        return source, package, info
+
+    def write_record(self, source, package, info):
+        site = package.parent
+        lines = []
+        for path in [source, *sorted(p for p in site.rglob("*") if p.is_file() and p.name != "RECORD")]:
+            value = base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest()).rstrip(b"=").decode()
+            lines.append("%s,sha256=%s,%d" % (os.path.relpath(path, site).replace(os.sep, "/"), value, path.stat().st_size))
+        lines += ["workspace_lifecycle/__pycache__/cli.cpython-314.pyc,,", info.name + "/RECORD,,"]
+        (info / "RECORD").write_bytes("".join(line + "\r\n" for line in lines).encode())
+
+    def write_package_config(self, source, package, info, /, lifecycle=None, **pin):
+        pin = {"distribution": "Workspace.Lifecycle", "package": str(package),
+               "sha256": cli.package_tree_sha256(package, info / "entry_points.txt"), **pin}
+        self.write_config(lifecycle={"argv": [sys.executable, str(source)], "source": str(source),
+                                     "interface": "resolve-run-v1", "package_pin": pin, **(lifecycle or {})})
+
+    def assert_refused(self, text):
+        result = self.invoke("grok", explain=True)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        refusal = json.loads(result.stdout)
+        self.assertIn(text, refusal["error"])
+        self.assertIn("recovery", refusal)
+
+    def link_directory(self, link, target):
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    LAUNCHERS = ("Scripts/workspace-lifecycle.exe", "bin/workspace-lifecycle")
+
+    def test_package_pin_survives_reinstall_with_new_launcher(self):
+        for index, launcher in enumerate(self.LAUNCHERS):
+            with self.subTest(launcher=launcher):
+                source, package, info = self.install_package(launcher, "venv%d" % index)
+                config = self.config.read_bytes()
+                before = digest(source)
+                self.assertEqual(self.invoke("grok").returncode, 23)
+                source.write_bytes(source.read_bytes() + b"# rebuilt launcher\n")
+                self.assertNotEqual(digest(source), before)
+                self.write_record(source, package, info)
+                result = self.invoke("grok")
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(json.loads(result.stderr.splitlines()[0])["lifecycle"][2], str(self.nested))
+                self.assertEqual(self.config.read_bytes(), config)
+
+    def test_package_tree_digest_format(self):
+        _, package, info = self.install_package(self.LAUNCHERS[0])
+        files = {"__init__.py": package / "__init__.py", "cli.py": package / "cli.py",
+                 "sub/mod.py": package / "sub" / "mod.py", "entry_points.txt": info / "entry_points.txt"}
+        lines = sorted("%s  %s\n" % (digest(path), name) for name, path in files.items())
+        self.assertEqual(cli.package_tree_sha256(package, info / "entry_points.txt"),
+                         hashlib.sha256("".join(lines).encode()).hexdigest())
+
+    def test_package_pin_accepts_this_installed_distribution(self):
+        package = Path(cli.__file__).resolve().parent
+        info, = package.parent.glob("agent_runtime-*.dist-info")
+        source = Path(sysconfig.get_path("scripts")).resolve() / ("agent-runtime" + (".exe" if os.name == "nt" else ""))
+        self.write_package_config(source, package, info, distribution="agent-runtime")
+        result = self.invoke("grok", explain=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_package_pin_refuses_changed_launcher(self):
+        for index, launcher in enumerate(self.LAUNCHERS):
+            with self.subTest(launcher=launcher):
+                source, _, _ = self.install_package(launcher, "venv%d" % index)
+                source.write_bytes(source.read_bytes() + b"# tampered\n")
+                self.assert_refused("source does not match its package RECORD")
+
+    def test_package_pin_refuses_changed_or_unrecorded_code(self):
+        source, package, info = self.install_package(self.LAUNCHERS[0])
+        original = (package / "cli.py").read_bytes()
+        (package / "cli.py").write_bytes(b"changed\n")
+        self.assert_refused("package pin does not match")
+        (package / "cli.py").write_bytes(original)
+        extra = package / "sub" / "extra.py"
+        extra.write_bytes(b"")
+        self.assert_refused("package pin does not match")
+        # A pin computed over the extra file still disagrees with RECORD.
+        self.write_package_config(source, package, info)
+        self.assert_refused("package files differ from its RECORD")
+        extra.unlink()
+        (package / "sub" / "mod.py").unlink()
+        self.write_package_config(source, package, info)
+        self.assert_refused("package files differ from its RECORD")
+
+    def test_package_pin_refuses_wrong_entry_point(self):
+        source, package, info = self.install_package(self.LAUNCHERS[0])
+        for text in ("[console_scripts]\nworkspace-lifecycle = other.cli:main\n",
+                     "[console_scripts]\nworkspace-lifecycle = workspace_lifecycle_other:main\n",
+                     "[console_scripts]\nworkspace-lifecycle = workspace_lifecycle.cli:other\n",
+                     "[console_scripts]\nother = workspace_lifecycle.cli:main\n",
+                     "[gui_scripts]\nworkspace-lifecycle = workspace_lifecycle.cli:main\n"):
+            with self.subTest(text=text):
+                (info / "entry_points.txt").write_text(text, encoding="utf-8")
+                self.write_record(source, package, info)
+                self.write_package_config(source, package, info)
+                self.assert_refused("does not enter package")
+        (info / "entry_points.txt").write_text("not an ini file\n", encoding="utf-8")
+        self.write_package_config(source, package, info)
+        self.assert_refused("entry_points.txt is invalid")
+
+    def test_package_pin_refuses_missing_or_multiple_dist_info(self):
+        _, package, info = self.install_package(self.LAUNCHERS[0])
+        second = package.parent / "Workspace.Lifecycle-0.9.dist-info"
+        second.mkdir()
+        self.assert_refused("found 2")
+        second.rmdir()
+        info.rename(package.parent / "workspace_lifecycle_extra-1.0.dist-info")
+        self.assert_refused("found 0")
+
+    def test_package_pin_refuses_invalid_record(self):
+        _, _, info = self.install_package(self.LAUNCHERS[0])
+        record = info / "RECORD"
+        original = record.read_bytes()
+        for data in (original + b"one,two\r\n", original + original, original + b'"open', original + b"\xff,,\r\n"):
+            with self.subTest(data=data[len(original):]):
+                record.write_bytes(data)
+                self.assert_refused("RECORD is invalid")
+        record.write_bytes(b"".join(original.splitlines(keepends=True)[1:]))
+        self.assert_refused("source does not match its package RECORD")
+        record.unlink()
+        self.assert_refused("path is unavailable")
+
+    def test_package_pin_refuses_links_and_escapes(self):
+        source, package, info = self.install_package(self.LAUNCHERS[0])
+        _, other, other_info = self.install_package(self.LAUNCHERS[0], "other")
+        self.write_package_config(source, other, other_info)
+        self.assert_refused("outside the environment")
+        self.write_package_config(source, package.parent / ".." / "site-packages" / package.name, info)
+        self.assert_refused("without ..")
+        self.write_package_config(source, package, info, package="workspace_lifecycle")
+        self.assert_refused("absolute path")
+        alias = self.root / "alias"
+        self.link_directory(alias, self.root / "venv")
+        self.write_package_config(source, alias / package.relative_to(self.root / "venv"), info)
+        self.assert_refused("is a link")
+        self.write_package_config(source, package, info)
+        self.link_directory(package / "linked", other)
+        self.assert_refused("contains a link")
+
+    def test_package_pin_configuration_is_exclusive_and_exact(self):
+        source, package, info = self.install_package(self.LAUNCHERS[0])
+        pins = [{"path": str(source), "sha256": digest(source)}]
+        self.write_package_config(source, package, info, lifecycle={"pins": pins})
+        self.assert_refused("without pins")
+        good = json.loads(self.config.read_text(encoding="utf-8"))["workspaces"][0]["lifecycle"]["package_pin"]
+        for pin in (None, [], {}, {**good, "extra": "x"}, {**good, "sha256": "abc"}, {**good, "sha256": None},
+                    {**good, "distribution": ""}, {**good, "package": 1}):
+            with self.subTest(pin=pin):
+                self.write_package_config(source, package, info, lifecycle={"package_pin": pin})
+                self.assert_refused("invalid lifecycle package_pin")
+        base = {"argv": [sys.executable, str(source)], "source": str(source), "interface": "resolve-run-v1"}
+        self.write_config(lifecycle=base)
+        neither = self.invoke("grok", explain=True)
+        self.assertEqual(neither.returncode, 2)
+        self.assertIn("requires nonempty source pins", neither.stdout)
+        self.write_config(lifecycle={**base, "pins": pins})
+        self.assertEqual(self.invoke("grok").returncode, 23)
+        self.write_config(handoff={"owner": "runtime", "argv": [sys.executable, str(source)], "source": str(source),
+                                   "source_sha256": digest(source), "package_pin": good})
+        self.assert_refused("only for a lifecycle")
 
     def test_installed_standard_entrypoints_use_explicit_config(self):
         scripts = Path(sysconfig.get_path("scripts"))

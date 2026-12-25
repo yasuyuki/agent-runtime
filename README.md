@@ -47,8 +47,8 @@ its own modules. Other entries stay in order. A PowerShell 7 process started
 later adds its directories again for its own children.
 
 The small schema keeps host-specific values in the configuration owner. This
-illustrates its shape; every shown path is a placeholder and every pin is the
-SHA-256 of the invoked source file.
+illustrates its shape; every shown path is a placeholder and every entry in
+`pins` is the SHA-256 of one file, including the invoked source.
 
 ```json
 {
@@ -66,6 +66,32 @@ SHA-256 of the invoked source file.
 }
 ```
 
+A lifecycle installed by pip can use `package_pin` instead of `pins`. A
+configuration with both or neither is refused. HANDOFF keeps `source_sha256`.
+
+```json
+"package_pin": {
+  "distribution": "workspace-lifecycle",
+  "package": "/absolute/lib/python3.14/site-packages/workspace_lifecycle",
+  "sha256": "..."
+}
+```
+
+`sha256` covers every `*.py` file in the package and the distribution's
+`entry_points.txt`, so reinstalling the same wheel keeps it, although pip writes
+a different launcher `.exe` each time. The runtime checks the launcher and the
+set of `*.py` files against the installation's `RECORD`. The package must be in
+the same environment as `source`, without links. Compute the value from a
+reviewed installation:
+
+```console
+python -c "import sys; from pathlib import Path; from agent_runtime.cli import package_tree_sha256; print(package_tree_sha256(*map(Path, sys.argv[1:])))" PACKAGE_DIR DIST_INFO/entry_points.txt
+```
+
+The digest is the SHA-256 of the byte-sorted UTF-8 lines
+`<sha256>  <path>\n`. Each path is relative to the package directory with `/`
+separators; `entry_points.txt` is always listed under that bare name.
+
 Version 0.2.0 required `state: "active"` and a `tools` list on every
 workspace and refused everything else. Those fields are now ignored.
 
@@ -74,7 +100,8 @@ unmanaged too. The runtime refuses a launch only for an invalid configuration
 or when running it would break a trust or evidence boundary. Examples are a
 missing vendor binding, a vendor that recurses into the runtime, a native cwd
 that does not exist, two native cwd options, a duplicate workspace root, an
-unsupported lifecycle interface, a changed lifecycle or receiver pin, and an
+unsupported lifecycle interface, a changed lifecycle or receiver pin, a
+lifecycle launcher that does not match its `RECORD`, and an
 unsuccessful HANDOFF receipt. A refusal is one JSON object on stderr with
 `error` and, when the user or configuration owner can resolve it, `recovery`.
 
